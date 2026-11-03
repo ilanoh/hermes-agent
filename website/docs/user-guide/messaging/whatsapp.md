@@ -106,6 +106,29 @@ file; they never create it, and a session that has not yet been started by the
 gateway reports `No WhatsApp bridge token`. A bridge launched by hand without
 `HERMES_WHATSAPP_BRIDGE_TOKEN` refuses to serve.
 
+### Running the bridge under its own account
+
+The bridge is a networked Node process with third party dependencies, and it
+runs with the gateway's privileges: a gateway started as root (an operations
+gateway on a server) hands root to Baileys, to ffmpeg, and to any caller holding
+the bearer, since `POST /send-media` reads whatever file path it is given. These
+optional settings, read like every other `WHATSAPP_*` value from the profile's
+`.env`, confine the bridge (POSIX only):
+
+| Variable | Effect |
+|----------|--------|
+| `WHATSAPP_BRIDGE_USER` | Unix account the bridge, and the ffmpeg it runs, starts as, with that account's groups only. Needs a gateway started as root. The bridge gets the account's `HOME` and the system temp folder. |
+| `WHATSAPP_BRIDGE_SPOOL_DIR` | The adapter copies each outgoing file into this folder before `/send-media` and removes the copy afterwards; the bridge refuses any path outside it (symlinks resolved), with the same answer whether the file exists or not. |
+| `WHATSAPP_BRIDGE_MEDIA_DIR` | Folder the bridge account writes inbound media into (`image/`, `audio/`, `document/`); the adapter accepts paths there next to its own cache folders. |
+| `WHATSAPP_BRIDGE_NODE` | Node executable the bridge account can run, when the managed one sits in a home it cannot read. |
+
+The bridge account needs to own the session folder
+(`platforms/whatsapp/session`) so it can write its credentials, to read the
+bridge scripts, and to read the spool folder (owned by the gateway, group
+readable by the bridge account). The bearer token is unchanged: the gateway
+still mints it at each spawn and passes it to the bridge in its environment.
+Every setting left unset keeps the default behaviour.
+
 ## Two Modes
 
 | Mode | How it works | Best for |

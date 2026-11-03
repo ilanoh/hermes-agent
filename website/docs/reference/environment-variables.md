@@ -398,6 +398,10 @@ These are set automatically by the Docker terminal backend when `proxy.enabled: 
 | `WHATSAPP_HOME_CHANNEL_NAME` | Display name for the WhatsApp home channel. |
 | `WHATSAPP_DEBUG` | Log raw message events in the bridge for troubleshooting (`true`/`false`) |
 | `HERMES_WHATSAPP_BRIDGE_TOKEN` | Set by the gateway on the bridge subprocess only (never in `.env`): the per-session secret from `platforms/whatsapp/session/.bridge-token` that every bridge HTTP route requires as a bearer token. A bridge started without it refuses to serve. |
+| `WHATSAPP_BRIDGE_USER` | POSIX account the WhatsApp bridge runs as when the gateway starts as root (default: the gateway's own account). See [Running the bridge under its own account](../user-guide/messaging/whatsapp.md#running-the-bridge-under-its-own-account). |
+| `WHATSAPP_BRIDGE_SPOOL_DIR` | Folder outgoing media is copied into before the bridge sends it; the bridge refuses any other path (default: unset, any readable path). |
+| `WHATSAPP_BRIDGE_MEDIA_DIR` | Folder the bridge writes inbound media into, with `image/`, `audio/` and `document/` subfolders (default: the profile's cache folders). |
+| `WHATSAPP_BRIDGE_NODE` | Node executable used to start the bridge (default: the managed Node). |
 | `WHATSAPP_CLOUD_PHONE_NUMBER_ID` | Meta Phone Number ID from the WhatsApp Business Cloud API (15–17 digits; **not** the phone number itself) |
 | `WHATSAPP_CLOUD_ACCESS_TOKEN` | Meta access token (starts with `EAA`); temporary tokens expire after 24h, System User tokens are permanent |
 | `WHATSAPP_CLOUD_APP_SECRET` | 32-char hex app secret used to verify inbound webhook signatures |

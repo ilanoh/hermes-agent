@@ -20,7 +20,10 @@ from gateway.platforms._shared import (
 from gateway.platforms.send_targets import StandaloneSendPolicy, regex_stripped_parser
 from hermes_cli._subprocess_compat import windows_detach_flags
 from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
-from hermes_constants import (ensure_private_store, find_node_executable, get_hermes_dir, with_hermes_node_path)
+from hermes_constants import (
+    SCRATCH_TMP_ENV_VARS, ensure_private_store, find_node_executable, get_hermes_dir, with_hermes_node_path)
+
+from . import bridge_access
 
 _IS_WINDOWS = platform.system() == "Windows"
 
@@ -247,14 +250,14 @@ def _write_bridge_pidfile(session_path: Path, pid: int, port: Optional[int] = No
         (session_path / "bridge.pid").write_text(text, encoding="utf-8")
 
 
-def _spawn_bridge_process(argv: list, log_fh, env: dict, umask: int = -1) -> subprocess.Popen:
+def _spawn_bridge_process(argv: list, log_fh, env: dict, umask: int = -1, **identity) -> subprocess.Popen:
     """Start the Node bridge as an owned child. It leads its own session (so a container stop
     reaches it directly, #127047) and dies with this process however this process dies: a SIGKILLed
     or OOM-killed gateway no longer leaves its bridge serving the port and the WhatsApp session.
     ``umask`` is the session store's (``ensure_private_store``): Baileys writes creds.json and the
-    signal keys at the process umask."""
+    signal keys at the process umask. ``identity`` is ``bridge_access.popen_identity``: the account it runs as."""
     return spawn_owned(argv, purpose="whatsapp-bridge", stdin=subprocess.DEVNULL, stdout=log_fh,
-                       stderr=log_fh, env=env, creationflags=windows_detach_flags(), umask=umask)
+                       stderr=log_fh, env=env, creationflags=windows_detach_flags(), umask=umask, **identity)
 
 
 def _owner_only_opener(path, flags):
@@ -386,7 +389,8 @@ def _is_allowed_bridge_path(url: str) -> bool:
         resolved = Path(url).resolve()
     except (OSError, ValueError):
         return False
-    for root in _cache_dirs():
+    media_dir = _wenv(bridge_access.MEDIA_ENV)
+    for root in (*_cache_dirs(), *((media_dir,) if media_dir else ())):
         with suppress(OSError, ValueError):
             if resolved.is_relative_to(Path(root).resolve()):
                 return True
@@ -819,6 +823,20 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             self._bridge_holder_unproven = True
         return False
 
+    def _apply_bridge_isolation(self, bridge_env: dict) -> None:
+        """Spool folder, media folder, HOME and temp folder of an isolated bridge (bridge_access.py); unset keys
+        change nothing. An account-switched bridge cannot write the gateway's owner-only scratch folder, so its
+        temp variables are dropped and Node falls back to the system temp folder."""
+        if spool_dir := _wenv(bridge_access.SPOOL_ENV):
+            bridge_env[bridge_access.SPOOL_ENV] = spool_dir
+        else:
+            bridge_env.pop(bridge_access.SPOOL_ENV, None)
+        bridge_env.update(bridge_access.media_dirs(_wenv(bridge_access.MEDIA_ENV)))
+        if home := bridge_access.bridge_home(_wenv(bridge_access.USER_ENV)):
+            bridge_env["HOME"] = home
+            for key in SCRATCH_TMP_ENV_VARS:
+                bridge_env.pop(key, None)
+
     def _bridge_env(self) -> dict:
         """Subprocess env: the adapter's EFFECTIVE profile policy + profile-resolved WHATSAPP_* values + cache dirs."""
         # The bridge is a networked Node process with third-party deps: it starts from the scrubbed
@@ -854,6 +872,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         # Without these the bridge hardcodes ~/.hermes/{image,audio,document}_cache (wrong under HERMES_HOME/profiles/cache layout).
         img_dir, audio_dir, _video_dir, doc_dir = _cache_dirs()
         bridge_env.update(HERMES_IMAGE_CACHE_DIR=str(img_dir), HERMES_AUDIO_CACHE_DIR=str(audio_dir), HERMES_DOCUMENT_CACHE_DIR=str(doc_dir))
+        self._apply_bridge_isolation(bridge_env)
         return bridge_env
 
     def _bridge_died(self, detail: str, code: str = "whatsapp_bridge_exited") -> bool:
@@ -1029,13 +1048,14 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             # Bridge output goes to a log file so QR codes, errors, and reconnection messages survive for troubleshooting.
             self._bridge_log = self._session_path.parent / "bridge.log"
             self._bridge_log_fh = bridge_log_fh = _open_bridge_log(self._bridge_log, private=store_umask >= 0)
-            node = find_node_executable("node")
+            node = _wenv(bridge_access.NODE_ENV) or find_node_executable("node")
             if node is None:
                 raise RuntimeError("Node.js is no longer available; run `hermes pm install`")
             bridge_env = self._bridge_env()
             self._bridge_process = _spawn_bridge_process(
                 [node, str(bridge_path), "--port", str(self._bridge_port), "--session", str(self._session_path),
-                 "--mode", _wenv("WHATSAPP_MODE", "self-chat")], bridge_log_fh, bridge_env, store_umask)
+                 "--mode", _wenv("WHATSAPP_MODE", "self-chat")], bridge_log_fh, bridge_env, store_umask,
+                **bridge_access.popen_identity(_wenv(bridge_access.USER_ENV)))
             _write_bridge_pidfile(self._session_path, self._bridge_process.pid, self._bridge_port)
             _write_bridge_fingerprint(self._session_path, _bridge_config_fingerprint(bridge_env, self._bridge_package_hash()))
             if not await self._wait_for_bridge():
@@ -1227,9 +1247,10 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         if not os.path.exists(file_path):
             return SendResult(success=False, error=f"File not found: {file_path}")
         jid = to_whatsapp_jid(chat_id)
-        payload: dict[str, Any] = {"chatId": jid, "filePath": file_path, "mediaType": media_type}
-        payload.update({k: v for k, v in (("caption", caption), ("fileName", file_name)) if v})
-        result = await self._post_bridge_message("send-media", payload, timeout=120)
+        with bridge_access.spooled(file_path, _wenv(bridge_access.SPOOL_ENV)) as sendable_path:
+            payload: dict[str, Any] = {"chatId": jid, "filePath": sendable_path, "mediaType": media_type}
+            payload.update({k: v for k, v in (("caption", caption), ("fileName", file_name)) if v})
+            result = await self._post_bridge_message("send-media", payload, timeout=120)
         if result.success and result.message_id:
             # A later quote of this attachment carries only a thumbnail stub; the bridge's cache
             # knows inbound media only, so index our own sends (the cron-delivered image case).
@@ -1641,10 +1662,11 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                             logger.warning("WhatsApp caption-fallback send failed for missing media")
                     return send_error(f"WhatsApp media file not found: {media_path}")
                 media_type = _bridge_media_type(media_path, is_voice, force_document)
-                payload: dict[str, Any] = {"chatId": normalized_chat_id, "filePath": media_path, "mediaType": media_type}
-                payload.update({k: v for k, v in (("fileName", os.path.basename(media_path) if media_type == "document" else None), ("caption", media_caption)) if v})
-                payload = _mention_first_payload(payload)
-                mid, err = await _post("send-media", payload, 120, "media")
+                with bridge_access.spooled(media_path, _wenv(bridge_access.SPOOL_ENV)) as sendable_path:
+                    payload: dict[str, Any] = {"chatId": normalized_chat_id, "filePath": sendable_path, "mediaType": media_type}
+                    payload.update({k: v for k, v in (("fileName", os.path.basename(media_path) if media_type == "document" else None), ("caption", media_caption)) if v})
+                    payload = _mention_first_payload(payload)
+                    mid, err = await _post("send-media", payload, 120, "media")
                 if err:
                     return err
                 last_message_id = mid or last_message_id
