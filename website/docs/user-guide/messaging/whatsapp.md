@@ -106,6 +106,24 @@ file; they never create it, and a session that has not yet been started by the
 gateway reports `No WhatsApp bridge token`. A bridge launched by hand without
 `HERMES_WHATSAPP_BRIDGE_TOKEN` refuses to serve.
 
+### Read only lookups for local tools
+
+Two bridge routes answer questions without sending anything to a chat. Like
+every route, they require the session bearer token.
+
+- `GET /check/:number` tells whether a phone number has a WhatsApp account
+  before anything is sent to it. The number is given with its country code;
+  spaces, dashes and `+` are ignored, and anything outside 8 to 15 digits is
+  refused with 400. The answer is `{ "number", "exists", "jid" }`.
+- `POST /history` asks the primary phone for older messages of one chat, the
+  ones sent before an anchor message, for example to rebuild context the
+  bridge never saw. The body is
+  `{ "chatId", "count", "anchor": { "id", "fromMe", "timestampMs" } }`, with at
+  most 50 messages per request. Each message comes back with its text and,
+  when WhatsApp still serves the file, its media as base64. The phone answers
+  asynchronously; with no answer within 30 seconds the list is empty. One
+  request per chat waits at a time, and a second one gets 409.
+
 ## Two Modes
 
 | Mode | How it works | Best for |

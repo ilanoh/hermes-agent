@@ -29,6 +29,8 @@ const ROUTES = [
   ['POST', '/send-location', { chatId: CHAT, latitude: 1, longitude: 2 }],
   ['POST', '/typing', { chatId: CHAT }],
   ['POST', '/read', { chatId: CHAT, messageId: 'M1' }],
+  ['GET', '/check/15550001111'],
+  ['POST', '/history', { chatId: CHAT, anchor: { id: 'M1', fromMe: false, timestampMs: 1 } }],
 ];
 
 test('bridge.js serves /auth-proof openly and puts every other route behind the session bearer', async () => {
@@ -62,6 +64,13 @@ test('bridge.js serves /auth-proof openly and puts every other route behind the 
           async sendPresenceUpdate() { record('presence'); },
           async readMessages() { record('read'); },
           async groupMetadata() { record('group'); return { subject: 'g', participants: [] }; },
+          async onWhatsApp(jid) { record('check'); return [{ exists: true, jid }]; },
+          async fetchMessageHistory(count, key) {
+            record('history');
+            const older = { key: { remoteJid: key.remoteJid, id: 'H1', fromMe: false }, messageTimestamp: 5,
+              message: { conversation: 'older' } };
+            setImmediate(() => socket.ev.emit('messaging-history.set', { syncType: 6, messages: [older] }));
+          },
         };
         setImmediate(() => socket.ev.emit('connection.update', { connection: 'open' }));
         return socket;
@@ -118,6 +127,14 @@ test('bridge.js serves /auth-proof openly and puts every other route behind the 
     assert.equal((await request('GET', '/health', undefined, bearer)).status, 200);
     assert.equal((await request('POST', '/send', ROUTES[3][2], bearer)).status, 200, output);
     assert.match(readFileSync(sentFile, 'utf8'), /send/);
+    const check = await request('GET', '/check/+1 555 000 1111', undefined, bearer);
+    assert.equal(check.status, 200, output);
+    assert.deepEqual(await check.json(), { number: '15550001111', exists: true, jid: CHAT });
+    assert.equal((await request('GET', '/check/123', undefined, bearer)).status, 400);
+    const history = await request('POST', '/history', ROUTES.at(-1)[2], bearer);
+    assert.equal(history.status, 200, output);
+    assert.deepEqual((await history.json()).messages,
+      [{ id: 'H1', fromMe: false, timestamp: 5, text: 'older', mediaKind: '', media: null }]);
   } finally {
     if (child && child.exitCode === null) {
       const exited = new Promise(resolve => child.once('exit', resolve));
