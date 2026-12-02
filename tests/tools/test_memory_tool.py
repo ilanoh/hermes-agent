@@ -1053,7 +1053,7 @@ class TestBackgroundReviewDeleteGate:
         assert result["success"] is True
         assert not result.get("staged"), result
         assert store._entries_for(target) == ["current environment fact"]
-        from tools.write_approval import MEMORY, pending_count
+        from approval.write_approval import MEMORY, pending_count
         assert pending_count(MEMORY) == 0
 
     @pytest.mark.parametrize("action", ["patch", "remove"])
