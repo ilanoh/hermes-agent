@@ -22,7 +22,7 @@ from hermes_cli._subprocess_compat import windows_detach_flags
 from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
 from hermes_constants import (ensure_private_store, find_node_executable, get_hermes_dir, with_hermes_node_path)
 
-from . import bridge_access, group_observe
+from . import bridge_access, group_observe, group_voice
 
 _IS_WINDOWS = platform.system() == "Windows"
 
@@ -372,7 +372,7 @@ from gateway.whatsapp_identity import normalize_whatsapp_mention_jid, to_whatsap
 from gateway.platforms.base import (
     BasePlatformAdapter, SendResult, SUPPORTED_DOCUMENT_TYPES, cache_image_from_url, cache_audio_from_url,
 )
-from gateway.platforms.helpers import cancel_task, chat_ordered_work, spoken_mention_clips, voice_mention_gate_enabled
+from gateway.platforms.helpers import cancel_task, chat_ordered_work
 from gateway.platforms.helpers import bypasses_chat_order
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import caption_is_command
@@ -1402,9 +1402,9 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 await self.handle_message(event)
 
     def _may_transcribe_at_gate(self, data: dict[str, Any]) -> bool:
-        """A group ``ptt`` the spoken-wake-word gate may transcribe (opt-in ``voice_mention_patterns``)."""
+        """A group ``ptt`` the gate may transcribe (``voice_mention_patterns`` names its group, or is true)."""
         return bool(data.get("isGroup") and str(data.get("mediaType") or "") == "ptt"
-                    and voice_mention_gate_enabled(self.config.extra))
+                    and group_voice.transcribes_group(self, str(data.get("chatId") or "")))
 
     def _log_delivery_status(self, data: dict[str, Any]) -> None:
         """One gateway.log line per delivery/read status change of a message Hermes sent (Baileys
@@ -1507,30 +1507,17 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             print(f"[{self.name}] Attached quoted-reply media: {path}", flush=True)
         return accepted
 
-    async def _spoken_mention_clips(self, data: dict[str, Any]) -> list[str]:
-        """A captionless group voice note (``ptt``) that only a wake word could admit: transcribe it
-        and match ``mention_patterns`` (opt-in ``voice_mention_patterns``, #102330)."""
-        body = str(data.get("body") or "").strip().lower()
-        if (str(data.get("mediaType") or "") != "ptt" or body not in ("", "[ptt received]") or not self._mention_patterns
-                or not voice_mention_gate_enabled(self.config.extra)
-                or not self._should_process_message(data, spoken_mention=True)):
-            return []
-        paths, _types = await self._collect_bridge_media(data, MessageType.VOICE)
-        # A bridge-cached path stays referenced by the bridge's quotedMediaCache: never delete it.
-        bridge_owned = frozenset(u for u in data.get("mediaUrls") or () if isinstance(u, str) and os.path.isabs(u))
-        return await spoken_mention_clips(
-            [p for p in paths if os.path.isabs(p)], self._mention_patterns, adapter=self, keep=bridge_owned,
-            source=self.build_source(chat_id=data.get("chatId", ""), chat_name=data.get("chatName"), chat_type="group",
-                                     user_id=data.get("senderId"), user_name=data.get("senderName"),
-                                     message_id=data.get("messageId")))
-
     async def _build_message_event(self, data: dict[str, Any]) -> Optional[MessageEvent]:
         """Build a MessageEvent from bridge message data, downloading images to cache."""
         try:
             clips: list[str] = []
-            if not self._should_process_message(data) and not (clips := await self._spoken_mention_clips(data)):
-                await group_observe.observe_group_message(self, data)
-                return None
+            if not self._should_process_message(data):
+                heard = await group_voice.hear_group_voice(self, data)
+                if not heard.spoken:
+                    if not await group_observe.observe_group_message(self, data, voice_notes=heard.notes):
+                        heard.discard()
+                    return None
+                clips = list(heard.paths)
             msg_type = self._classify_bridge_message(data)
             source = self.build_source(chat_id=data.get("chatId", ""), chat_name=data.get("chatName"), chat_type="group" if data.get("isGroup", False) else "dm",
                                        user_id=data.get("senderId"), user_name=data.get("senderName"),

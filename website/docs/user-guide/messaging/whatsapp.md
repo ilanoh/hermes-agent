@@ -247,9 +247,12 @@ addresses by LID matches through the phone number Baileys supplies alongside it,
 needs the participant paired or `WHATSAPP_ALLOW_ALL_USERS=true`. By default the bot answers every admitted group
 message; set `require_mention: true` / `WHATSAPP_REQUIRE_MENTION=true` to answer only @mentions, replies to the
 bot, or `/commands` (groups in `free_response_chats` are exempt). Regex wake words go in `mention_patterns`.
-A captionless voice note can only match them with `voice_mention_patterns: true`, which transcribes the group
-voice note first (off by default: every unaddressed voice note then goes to your speech-to-text provider; the
-turn reuses that transcript).
+A captionless voice note can only match them with `voice_mention_patterns`, which transcribes the group
+voice note first. Set it to `true` for every admitted group, or to a list of group JIDs to choose the groups
+(off by default: every unaddressed voice note of those groups goes to your speech-to-text provider). Each voice
+note is transcribed once: the turn reuses the transcript, and in a group under `observe_unmentioned_group_messages` an unaddressed note
+is kept as context with its transcript. In other groups an observed voice note is kept by its path only. DMs
+always transcribe.
 
 Then start the gateway:
 

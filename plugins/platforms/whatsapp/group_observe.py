@@ -17,7 +17,10 @@ import time
 from typing import Any, Optional
 
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.platforms.helpers import tag_safe_display_name, transcribe_observed_clips
+from gateway.platforms.helpers import tag_safe_display_name, transcribe_group_clips
+from gateway.run_inbound_transcription import GatewayInboundTranscriptionMixin
+
+from . import group_voice
 
 logger = logging.getLogger(__name__)
 
@@ -98,14 +101,17 @@ def shared_sender_suffix(event: MessageEvent) -> str:
 
 
 async def _media_notes(adapter: Any, data: dict[str, Any], source) -> list[str]:
-    """One text note per attachment: a voice note is transcribed, other files are named with how to open them."""
+    """One text note per attachment. A voice note is transcribed when its group transcribes every voice
+    note (``group_voice``), else named by its path; other files are named with how to open them."""
     msg_type = adapter._classify_bridge_message(data)
     if msg_type == MessageType.TEXT:
         return []
     paths, _types = await adapter._collect_bridge_media(data, msg_type)
     paths = [p for p in paths if isinstance(p, str) and os.path.isabs(p)]
     if msg_type in (MessageType.VOICE, MessageType.AUDIO):
-        return await transcribe_observed_clips(paths, adapter=adapter, source=source)
+        if group_voice.transcribes_group(adapter, source.chat_id):
+            return (await transcribe_group_clips(paths, adapter=adapter, source=source)).notes
+        return [GatewayInboundTranscriptionMixin._untranscribed_audio_note(path) for path in paths]
     hint = _MEDIA_HINT.get(msg_type, "file; open it with your file tools")
     return [f"[{hint}: {path}]" for path in paths]
 
@@ -115,8 +121,13 @@ def _observed_body(adapter: Any, data: dict[str, Any]) -> str:
     return "" if body.strip().lower() in ("[ptt received]", "[image received]", "[video received]") else body
 
 
-async def observe_group_message(adapter: Any, data: dict[str, Any]) -> bool:
-    """Append an unaddressed message of an observed group to the chat's shared session. True when stored."""
+async def observe_group_message(adapter: Any, data: dict[str, Any], *,
+                                voice_notes: Optional[tuple[str, ...]] = None) -> bool:
+    """Append an unaddressed message of an observed group to the chat's shared session. True when stored.
+
+    ``voice_notes``: the notes of a voice note the gate already transcribed, kept instead of a second
+    STT call.
+    """
     chat_id = str(data.get("chatId") or "")
     store = getattr(adapter, "_session_store", None)
     if not store or not data.get("isGroup") or data.get("fromMe") or not is_observed_chat(adapter, chat_id):
@@ -125,7 +136,7 @@ async def observe_group_message(adapter: Any, data: dict[str, Any]) -> bool:
         chat_id=chat_id, chat_name=data.get("chatName"), chat_type="group", user_id=data.get("senderId"),
         user_name=data.get("senderName"), message_id=data.get("messageId"))
     try:
-        notes = await _media_notes(adapter, data, source)
+        notes = list(voice_notes) if voice_notes is not None else await _media_notes(adapter, data, source)
         text = "\n".join(part for part in (_observed_body(adapter, data), *notes) if part.strip())
         if not text:
             return False

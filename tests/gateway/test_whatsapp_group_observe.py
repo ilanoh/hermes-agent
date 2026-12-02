@@ -2,7 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -28,12 +28,14 @@ class _Store:
         self.rows.append((session_id, entry))
 
 
-def _adapter(observe=True, group_allow_from=(GROUP,), free_response_chats=()):
+def _adapter(observe=True, group_allow_from=(GROUP,), free_response_chats=(), voice_mention_patterns=None):
     from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
 
     extra = {"require_mention": True, "mention_patterns": [r"\bhermes\b"], "group_policy": "allowlist",
              "group_allow_from": list(group_allow_from), "free_response_chats": list(free_response_chats),
              "observe_unmentioned_group_messages": observe}
+    if voice_mention_patterns is not None:
+        extra["voice_mention_patterns"] = voice_mention_patterns
     adapter = object.__new__(WhatsAppAdapter)
     adapter.platform = Platform.WHATSAPP
     adapter.config = PlatformConfig(enabled=True, extra=extra)
@@ -88,18 +90,39 @@ def test_nothing_is_observed_outside_an_explicitly_allowlisted_group(adapter_kwa
     assert adapter._session_store.rows == []
 
 
-def test_observed_voice_note_keeps_its_transcript(monkeypatch):
-    adapter = _adapter()
-    clip = "/cache/audio/voice_1.ogg"
-    monkeypatch.setattr(adapter, "_collect_bridge_media", AsyncMock(return_value=([clip], ["audio/ogg"])))
-    transcribe = AsyncMock(return_value=['[voice message transcript: "le devis ne part pas"]'])
-    monkeypatch.setattr(group_observe, "transcribe_observed_clips", transcribe)
+@pytest.mark.parametrize("voice_setting, spoken, stt_calls, addressed", [
+    ([GROUP], "le devis ne part pas", 1, False),
+    ([GROUP], "hermes, le devis ne part pas", 1, True),
+    (True, "le devis ne part pas", 1, False),
+    ([OTHER_GROUP], "hermes, le devis ne part pas", 0, False),
+    (None, "le devis ne part pas", 0, False),
+])
+def test_a_group_voice_note_goes_through_speech_to_text_once_when_its_group_transcribes(
+        tmp_path, monkeypatch, voice_setting, spoken, stt_calls, addressed):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    adapter = _adapter(voice_mention_patterns=voice_setting)
+    clip = tmp_path / "cache" / "audio" / "voice_1.ogg"
+    clip.parent.mkdir(parents=True)
+    clip.write_bytes(b"OggS" + b"\x01" * 64)
+    monkeypatch.setattr(adapter, "_collect_bridge_media", AsyncMock(return_value=([str(clip)], ["audio/ogg"])))
+    calls = []
 
-    assert _observe(adapter, _message("[ptt received]", hasMedia=True, mediaType="ptt", mediaUrls=[clip])) is True
+    def transcribe(path, _model=None, _source=None):
+        calls.append(path)
+        return {"success": True, "transcript": spoken, "provider": "fake"}
 
-    assert transcribe.await_args.args[0] == [clip]
+    data = _message("[ptt received]", hasMedia=True, mediaType="ptt", mime="audio/ogg", mediaUrls=[str(clip)])
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
+        event = asyncio.run(adapter._build_message_event(data))
+
+    assert len(calls) == stt_calls
+    assert isinstance(event, MessageEvent) is addressed
+    if addressed:
+        assert event.media_urls == [str(clip)] and event.reply_expected is True
+        return
     content = adapter._session_store.rows[0][1]["content"]
-    assert content == '[Claire|33600000001@lid]\n[voice message transcript: "le devis ne part pas"]'
+    assert (f'"{spoken}"' in content) is bool(stt_calls)
+    assert "voice_1.ogg" in content, "the note names the clip, transcribed or not"
 
 
 def test_observed_image_names_its_cached_path_and_how_to_open_it(monkeypatch):

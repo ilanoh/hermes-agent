@@ -17,7 +17,7 @@ import threading
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Iterator, MutableMapping, Optional
+from typing import Any, Iterator, MutableMapping, NamedTuple, Optional
 from urllib.parse import urljoin, urlsplit
 from agent.async_utils import consume_detached_task_result
 from gateway.platforms.event import MessageEvent
@@ -664,62 +664,66 @@ def bypasses_chat_order(text: Any) -> bool:
     return cmd is not None and cmd.name in _ESCAPE_HATCHES
 
 
-async def spoken_mention_clips(paths: list[str], patterns, *, adapter: Any = None, source: Any = None,
-                               keep: frozenset = frozenset()) -> list[str]:
-    """Transcribe a group voice note that only a spoken wake word could admit and match ``patterns``
-    against the transcript (the text gate runs before STT, so it never sees one: #102330). STT runs
-    in the profile *source* routes to (``adapter.gateway_runner``) and never when that profile
-    disables it. On a match, the clips to attach; the turn reuses their transcripts, one STT call
-    per clip. Otherwise ``[]``, and the clips fetched only for this check are deleted (never those
-    in *keep*, which another owner still references)."""
-    from gateway.run_inbound_transcription import (remember_gate_transcript, stt_enabled_for_turn,
-                                                   transcribe_one_clip)
-    results: dict = {}
+class GroupClips(NamedTuple):
+    """One note per clip of a group voice note; ``spoken`` when a transcript matched the wake words."""
+    notes: list[str]
+    spoken: bool
+
+
+async def transcribe_group_clips(paths: list[str], *, adapter: Any = None, source: Any = None,
+                                 patterns=()) -> GroupClips:
+    """Transcribe a group voice note in the profile *source* routes to (``adapter.gateway_runner``),
+    never when that profile disables STT or the sender would be refused: a clip it skips or fails
+    keeps the neutral note naming its path. A transcript matching ``patterns`` is a spoken wake word
+    (#102330), and the transcripts are then remembered in that profile for the turn, which reuses
+    them instead of a second STT call."""
+    from gateway.run_inbound_transcription import (GatewayInboundTranscriptionMixin, remember_gate_transcript,
+                                                   stt_enabled_for_turn)
+    async with _gate_stt_scope(adapter, source):
+        from speech.transcription.transcriber import is_stt_enabled
+        enabled = stt_enabled_for_turn(getattr(adapter, "gateway_runner", None)) \
+            and _sender_may_use_bot(adapter, source) and await asyncio.to_thread(is_stt_enabled)
+        if not enabled:
+            return GroupClips([GatewayInboundTranscriptionMixin._untranscribed_audio_note(p) for p in paths], False)
+        results = [await _transcribe_group_clip(path) for path in paths]
+        spoken = any(text and any(p.search(text) for p in patterns) for text, _note in results)
+        if spoken:
+            for path, (text, _note) in zip(paths, results):
+                if text is not None:
+                    remember_gate_transcript(path, text)
+        return GroupClips([note for _text, note in results], spoken)
+
+
+async def _transcribe_group_clip(path: str) -> tuple[Optional[str], str]:
+    from gateway.run_inbound_transcription import GatewayInboundTranscriptionMixin, transcribe_one_clip
     try:
-        async with _gate_stt_scope(adapter, source):
-            from speech.transcription.transcriber import is_stt_enabled
-            enabled = stt_enabled_for_turn(getattr(adapter, "gateway_runner", None)) \
-                and _sender_may_use_bot(adapter, source) and await asyncio.to_thread(is_stt_enabled)
-            for path in paths if enabled else ():
-                try:
-                    results[path] = await transcribe_one_clip(path)
-                except Exception as exc:  # health: allow BLE001 -- an STT failure is a non-match, never a crash
-                    logger.warning("Spoken mention check could not transcribe %s: %s", path, exc)
-            if any(text and any(p.search(text) for p in patterns) for text, _note in results.values()):
-                for path, (text, _note) in results.items():
-                    if text is not None:
-                        remember_gate_transcript(path, text)
-                return list(paths)
-    except Exception as exc:  # health: allow BLE001 -- an unroutable source is dropped by ingress anyway
-        logger.warning("Spoken mention check could not enter the routed profile: %s", exc)
+        return await transcribe_one_clip(path)
+    except Exception as exc:  # health: allow BLE001 -- an STT failure keeps the neutral note, never a crash
+        logger.warning("Group voice note could not be transcribed %s: %s", path, exc)
+        return None, GatewayInboundTranscriptionMixin._untranscribed_audio_note(path)
+
+
+def discard_clips(paths: list[str], keep: frozenset = frozenset()) -> None:
+    """Delete clips fetched only for a gate check, never those in *keep*, which another owner references."""
     for path in paths:
         if path not in keep:
             with contextlib.suppress(OSError):
                 os.remove(path)
+
+
+async def spoken_mention_clips(paths: list[str], patterns, *, adapter: Any = None, source: Any = None,
+                               keep: frozenset = frozenset()) -> list[str]:
+    """Transcribe a group voice note that only a spoken wake word could admit and match ``patterns``
+    against the transcript (the text gate runs before STT, so it never sees one: #102330). On a
+    match, the clips to attach; the turn reuses their transcripts, one STT call per clip. Otherwise
+    ``[]``, and the clips fetched only for this check are deleted (never those in *keep*)."""
+    try:
+        if (await transcribe_group_clips(paths, adapter=adapter, source=source, patterns=patterns)).spoken:
+            return list(paths)
+    except Exception as exc:  # health: allow BLE001 -- an unroutable source is dropped by ingress anyway
+        logger.warning("Spoken mention check could not enter the routed profile: %s", exc)
+    discard_clips(paths, keep)
     return []
-
-
-async def transcribe_observed_clips(paths: list[str], *, adapter: Any = None, source: Any = None) -> list[str]:
-    """One transcript note per clip of an observed (unaddressed) group voice note, so the chatter a later
-    turn reads keeps what was said. STT runs in the profile *source* routes to, never when that profile
-    disables it or the sender would be refused; then each clip keeps a neutral note with its path."""
-    from gateway.run_inbound_transcription import GatewayInboundTranscriptionMixin, stt_enabled_for_turn, transcribe_one_clip
-    notes: list[str] = []
-    async with _gate_stt_scope(adapter, source):
-        from tools.transcription_tools import is_stt_enabled
-        enabled = stt_enabled_for_turn(getattr(adapter, "gateway_runner", None)) \
-            and _sender_may_use_bot(adapter, source) and await asyncio.to_thread(is_stt_enabled)
-        for path in paths:
-            if not enabled:
-                notes.append(GatewayInboundTranscriptionMixin._untranscribed_audio_note(path))
-                continue
-            try:
-                _text, note = await transcribe_one_clip(path)
-            except Exception as exc:  # health: allow BLE001 -- an STT failure keeps the neutral note
-                logger.warning("Observed voice note could not be transcribed %s: %s", path, exc)
-                note = GatewayInboundTranscriptionMixin._untranscribed_audio_note(path)
-            notes.append(note)
-    return notes
 
 
 class ChatOrderedWork:
