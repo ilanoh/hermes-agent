@@ -505,12 +505,15 @@ def read_yaml_layers(home: Path) -> dict:
     (``gateway.relay.relay_explicitly_disabled``) reads through here so it cannot disagree with
     ``load_gateway_config()`` on which files count.
     """
-    from hermes_cli.config_backend import config_exists, read_config_doc
+    from hermes_cli.config_backend import config_exists, read_config_doc_readonly
 
     config_path = Path(home) / "config.yaml"
     yaml_cfg: dict = {}
     if config_exists(config_path):
-        yaml_cfg = read_config_doc(config_path) or {}
+        # Signature-cached parse: cron and housekeeping read the primary's routes through here for
+        # every served profile every minute, and re-parsing an unchanged config.yaml was most of their
+        # CPU. The cached document is shared, so it is only read: the expansion below builds new dicts.
+        yaml_cfg = read_config_doc_readonly(config_path) or {}
 
     from hermes_cli.config import _expand_env_vars
 
@@ -518,6 +521,7 @@ def read_yaml_layers(home: Path) -> dict:
     # adapter settings (webhook secret, api_server key, teams credentials) arrive resolved
     # instead of as literal refs. User layer first: the managed overlay is expanded by
     # apply_managed_overlay itself and must not be re-resolved (config_effective._effective order).
+    # It also copies every dict and list, which keeps the overlay's in-place merge off the cache.
     yaml_cfg = _expand_env_vars(yaml_cfg)
 
     # Managed scope: overlay administrator-pinned values (this loader bypasses

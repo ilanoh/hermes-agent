@@ -235,6 +235,22 @@ class TestPipelinesConsultTheBackend:
         assert read_yaml_layers(home)["model"]["default"] == "my-model"
         assert "read" in backend.ops(home)
 
+    def test_gateway_yaml_layers_parse_an_unchanged_file_once(self, recording, monkeypatch):
+        # Cron and housekeeping read the primary's routes per served profile per tick.
+        from gateway.config_loader import read_yaml_layers
+        from utils import files
+        home, _backend = recording
+        parses = []
+        real_parse = files.fast_safe_load
+        monkeypatch.setattr(files, "fast_safe_load", lambda stream: parses.append(1) or real_parse(stream))
+        first = read_yaml_layers(home)
+        first["model"]["default"] = "mutated by a caller"
+        assert read_yaml_layers(home)["model"]["default"] == "my-model"
+        assert len(parses) == 1
+        (home / "config.yaml").write_text("model:\n  default: edited-model\n", encoding="utf-8")
+        assert read_yaml_layers(home)["model"]["default"] == "edited-model"
+        assert len(parses) == 2
+
     def test_dotenv_secrets_read(self, recording):
         from hermes_cli.env_loader import _load_secrets_config
         home, backend = recording
