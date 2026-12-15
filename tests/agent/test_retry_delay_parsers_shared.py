@@ -97,8 +97,8 @@ class TestZaiResetInstant:
             (datetime.now(UTC).astimezone(timezone(timedelta(hours=8))) + timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S"))
         assert reset_delay_from_message(message) == pytest.approx(3 * 86_400, abs=2)
 
-    def test_past_instant_gives_no_reset(self):
-        assert reset_delay_from_message(self._zai_message(-600)) is None
+    def test_passed_instant_means_the_window_is_open(self):
+        assert reset_delay_from_message(self._zai_message(-600)) == 0.0
 
     def test_instant_with_a_zone_is_not_this_grammar(self):
         stamp = (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")

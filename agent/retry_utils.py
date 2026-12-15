@@ -84,16 +84,16 @@ _RESETS_IN_SECONDS_FIELD_RE = re.compile(r"resets_in_seconds\W{1,4}(\d+(?:\.\d+)
 # zone: "Usage limit reached for 5 hour. Your limit will reset at 2026-12-15 20:10:50" was answered at
 # 11:37 UTC and the window reopened at 12:10 UTC (#46891). A timestamp followed by a zone is not this grammar.
 _ZAI_RESET_AT_RE = re.compile(
-    r"your\s+limit\s+will\s+reset\s+at\s+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})(?!\.?\d*\s*(?:[+-]\d|Z\b|UTC|GMT))",
+    r"your\s+limit\s+will\s+reset\s+at\s+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})(?![.\d]*\s*(?:[+-]\d|z\b|utc|gmt))",
     re.IGNORECASE,
 )
 _ZAI_RESET_ZONE = timezone(timedelta(hours=8), "CST")
 
 
-def _zai_reset_seconds(m: re.Match[str]) -> Optional[float]:
+def _zai_reset_seconds(m: re.Match[str]) -> float:
+    """Seconds until Z.AI's stated reopening, read as UTC+8; 0 once it has passed."""
     when = datetime.fromisoformat(m.group(1)).replace(tzinfo=_ZAI_RESET_ZONE)
-    seconds = (when - datetime.now(UTC)).total_seconds()
-    return seconds if seconds > 0 else None
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
 def _quota_reset_seconds(m: re.Match[str]) -> float:
