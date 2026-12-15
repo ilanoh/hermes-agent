@@ -72,3 +72,36 @@ class TestResetDelayOneTable:
 
         assert reset_delay_from_message("resets in the future, maybe") is None
         assert "reset_at" not in _normalize_error_context({"message": "resets in the future, maybe"})
+
+
+class TestZaiResetInstant:
+    """Z.AI's 1308/1310 refusals name the reopening instant in UTC+8 with no zone (#46891)."""
+
+    @staticmethod
+    def _zai_message(seconds_ahead: int, code: str = "1308") -> str:
+        china = datetime.now(UTC).astimezone(timezone(timedelta(hours=8))) + timedelta(seconds=seconds_ahead)
+        stamp = china.strftime("%Y-%m-%d %H:%M:%S")
+        return f"Error code: 429 - {{'error': {{'code': '{code}', 'message': 'Usage limit reached for 5 hour. Your limit will reset at {stamp}'}}}}"
+
+    def test_reset_instant_is_read_as_china_standard_time(self):
+        import time
+        from agent.credential_pool import _normalize_error_context
+
+        message = self._zai_message(2 * 3600)
+        assert reset_delay_from_message(message) == pytest.approx(2 * 3600, abs=2)
+        normalized = _normalize_error_context({"message": message})
+        assert normalized["reset_at"] - time.time() == pytest.approx(2 * 3600, abs=3)
+
+    def test_weekly_refusal_reads_the_same_grammar(self):
+        message = "[1310][Weekly/Monthly Limit Exhausted. Your limit will reset at {}]".format(
+            (datetime.now(UTC).astimezone(timezone(timedelta(hours=8))) + timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S"))
+        assert reset_delay_from_message(message) == pytest.approx(3 * 86_400, abs=2)
+
+    def test_past_instant_gives_no_reset(self):
+        assert reset_delay_from_message(self._zai_message(-600)) is None
+
+    def test_instant_with_a_zone_is_not_this_grammar(self):
+        stamp = (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        assert reset_delay_from_message(f"Your limit will reset at {stamp} UTC") is None
+        assert reset_delay_from_message(f"Your limit will reset at {stamp}+00:00") is None
+
